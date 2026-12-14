@@ -9,6 +9,9 @@ const {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
+  ModalBuilder,
+  TextInputBuilder,
+  TextInputStyle,
   MessageFlags,
   AttachmentBuilder
 } = require("discord.js");
@@ -132,6 +135,246 @@ function getTicketButtons() {
 
 module.exports = client => {
   client.on(Events.InteractionCreate, async interaction => {
+
+    // =====================================
+    // VALORANT SHOP: CUSTOMER FORM + ORDER WORKFLOW
+    // =====================================
+
+    // Step 1: Buy Now opens a product-specific modal.
+    if (interaction.isButton() && interaction.customId.startsWith("shop_buy:")) {
+      try {
+        if (!interaction.guild) {
+          return interaction.reply({ content: "Shop orders must be placed inside the server.", flags: MessageFlags.Ephemeral });
+        }
+
+        const ShopProduct = require("../models/ShopProduct");
+        const productId = interaction.customId.slice("shop_buy:".length);
+        const product = await ShopProduct.findOne({ _id: productId, active: true }).lean();
+        if (!product) {
+          return interaction.reply({ content: "This product is no longer available.", flags: MessageFlags.Ephemeral });
+        }
+
+        const modal = new ModalBuilder()
+          .setCustomId(`shop_order_form:${product._id}`)
+          .setTitle(product.type === "vp_topup" ? "Valorant VP Order Details" : "Gift Card Order Details");
+
+        if (product.type === "vp_topup") {
+          const riotId = new TextInputBuilder()
+            .setCustomId("riot_id")
+            .setLabel("Riot ID (name only)")
+            .setPlaceholder("Example: DragonPlayer")
+            .setStyle(TextInputStyle.Short)
+            .setMinLength(2).setMaxLength(32).setRequired(true);
+          const tagline = new TextInputBuilder()
+            .setCustomId("riot_tagline")
+            .setLabel("Riot tagline (without #)")
+            .setPlaceholder("Example: 1234")
+            .setStyle(TextInputStyle.Short)
+            .setMinLength(1).setMaxLength(8).setRequired(true);
+          modal.addComponents(
+            new ActionRowBuilder().addComponents(riotId),
+            new ActionRowBuilder().addComponents(tagline)
+          );
+        } else {
+          const region = new TextInputBuilder()
+            .setCustomId("gift_region")
+            .setLabel("Gift card region")
+            .setPlaceholder("Example: India")
+            .setStyle(TextInputStyle.Short)
+            .setMinLength(2).setMaxLength(40).setRequired(true);
+          const email = new TextInputBuilder()
+            .setCustomId("delivery_email")
+            .setLabel("Delivery email")
+            .setPlaceholder("name@example.com")
+            .setStyle(TextInputStyle.Short)
+            .setMinLength(5).setMaxLength(100).setRequired(true);
+          modal.addComponents(
+            new ActionRowBuilder().addComponents(region),
+            new ActionRowBuilder().addComponents(email)
+          );
+        }
+
+        return interaction.showModal(modal);
+      } catch (error) {
+        console.error("Shop product form error:", error);
+        if (interaction.replied || interaction.deferred) {
+          return interaction.followUp({ content: "Could not open the order form. Please try again.", flags: MessageFlags.Ephemeral }).catch(() => null);
+        }
+        return interaction.reply({ content: "Could not open the order form. Please try again.", flags: MessageFlags.Ephemeral }).catch(() => null);
+      }
+    }
+
+    // Step 2: Validate form, create MongoDB order first, then create the private channel.
+    if (interaction.isModalSubmit() && interaction.customId.startsWith("shop_order_form:")) {
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const ShopProduct = require("../models/ShopProduct");
+      const ShopOrder = require("../models/ShopOrder");
+      let createdChannel = null;
+      let createdOrder = null;
+
+      try {
+        if (!interaction.guild) return interaction.editReply("Orders can only be submitted inside the server.");
+        const productId = interaction.customId.slice("shop_order_form:".length);
+        const product = await ShopProduct.findOne({ _id: productId, active: true });
+        if (!product) return interaction.editReply("This product is no longer available. Please return to the shop.");
+
+        const details = {};
+        if (product.type === "vp_topup") {
+          const riotId = interaction.fields.getTextInputValue("riot_id").trim();
+          const tagline = interaction.fields.getTextInputValue("riot_tagline").trim().replace(/^#/, "");
+          if (!/^[\p{L}\p{N} _.-]{2,32}$/u.test(riotId) || !/^[\p{L}\p{N}]{1,8}$/u.test(tagline)) {
+            return interaction.editReply("Please enter a valid Riot ID and tagline. Do not include your password or OTP.");
+          }
+          details.riotId = riotId;
+          details.riotTagline = tagline;
+        } else {
+          const region = interaction.fields.getTextInputValue("gift_region").trim();
+          const email = interaction.fields.getTextInputValue("delivery_email").trim();
+          if (region.length < 2 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+            return interaction.editReply("Please enter a valid gift-card region and email address.");
+          }
+          details.giftCardRegion = region;
+          details.deliveryEmail = email;
+        }
+
+        const staffRoleIds = [process.env.SHOP_STAFF_ROLE_ID, process.env.ADMIN_ROLE_ID].filter(Boolean);
+        const missingRoles = [];
+        for (const id of staffRoleIds) {
+          const role = await interaction.guild.roles.fetch(id).catch(() => null);
+          if (!role) missingRoles.push(id);
+        }
+        if (missingRoles.length) {
+          return interaction.editReply("Shop staff role configuration is invalid. Please contact an administrator.");
+        }
+
+        const crypto = require("node:crypto");
+        const orderNumber = `8BD-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
+        createdOrder = await ShopOrder.create({
+          orderNumber,
+          guildId: interaction.guildId,
+          userId: interaction.user.id,
+          username: interaction.user.tag,
+          productId: product._id,
+          productName: product.name,
+          productType: product.type,
+          amount: product.price,
+          region: product.type === "gift_card" ? details.giftCardRegion : product.region,
+          customerDetails: details,
+          status: "requested",
+          statusHistory: [{ status: "requested", changedBy: interaction.user.id, note: "Customer submitted order form." }]
+        });
+
+        const botMember = await interaction.guild.members.fetchMe();
+        if (!botMember.permissions.has(PermissionFlagsBits.ManageChannels)) {
+          throw new Error("Bot is missing Manage Channels permission.");
+        }
+
+        const permissionOverwrites = [
+          { id: interaction.guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
+          { id: interaction.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.AttachFiles] },
+          { id: interaction.client.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.ManageChannels, PermissionFlagsBits.EmbedLinks] },
+          ...staffRoleIds.map(id => ({ id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.EmbedLinks] }))
+        ];
+
+        createdChannel = await interaction.guild.channels.create({
+          name: `order-${orderNumber.toLowerCase()}`,
+          type: ChannelType.GuildText,
+          topic: `8BittDRAGONS order ${orderNumber} • customer ${interaction.user.id}`,
+          permissionOverwrites,
+          reason: `Shop order ${orderNumber} created by ${interaction.user.tag}`
+        });
+
+        createdOrder.orderChannelId = createdChannel.id;
+        await createdOrder.save();
+
+        const customerDetailsText = product.type === "vp_topup"
+          ? `Riot ID: **${details.riotId}#${details.riotTagline}**`
+          : `Gift-card region: **${details.giftCardRegion}**\nDelivery email: **${details.deliveryEmail}**`;
+        const orderEmbed = new EmbedBuilder()
+          .setColor(0xE94B4B)
+          .setTitle(`🛒 Valorant Order • ${orderNumber}`)
+          .setDescription(`Customer: <@${interaction.user.id}>\nProduct: **${product.name}**\nType: **${product.type === "vp_topup" ? "VP Top-up" : "Gift Card"}**\nAmount: **₹${Number(product.price).toFixed(2)}**\nProduct region: **${product.region || "Not specified"}**\nStatus: **🟡 Requested**`)
+          .addFields({ name: "Customer details (private)", value: customerDetailsText })
+          .setFooter({ text: "Never share account passwords or OTPs. Payment is not confirmed by this order." })
+          .setTimestamp();
+
+        const staffButtons = new ActionRowBuilder().addComponents(
+          new ButtonBuilder().setCustomId(`shop_order:accept:${createdOrder._id}`).setLabel("Accept / Request Payment").setStyle(ButtonStyle.Success),
+          new ButtonBuilder().setCustomId(`shop_order:cancel:${createdOrder._id}`).setLabel("Cancel").setStyle(ButtonStyle.Danger)
+        );
+        await createdChannel.send({
+          content: `<@${interaction.user.id}> ${staffRoleIds.map(id => `<@&${id}>`).join(" ")}`,
+          embeds: [orderEmbed],
+          components: [staffButtons],
+          allowedMentions: { users: [interaction.user.id], roles: staffRoleIds }
+        });
+
+        return interaction.editReply(`✅ Order **${orderNumber}** created. Continue in ${createdChannel}. Shop Staff will confirm availability and send payment instructions.`);
+      } catch (error) {
+        console.error("Shop order creation error:", error);
+        if (createdOrder?._id) await require("../models/ShopOrder").deleteOne({ _id: createdOrder._id }).catch(() => null);
+        if (createdChannel) await createdChannel.delete("Rolling back incomplete shop order").catch(() => null);
+        return interaction.editReply("❌ Could not complete your order. No payment has been taken. Please contact Purchase Support.").catch(() => null);
+      }
+    }
+
+    // Step 3: Staff controls. Paid status can ONLY be set by a verified payment webhook.
+    if (interaction.isButton() && interaction.customId.startsWith("shop_order:")) {
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      try {
+        if (!interaction.guild) return interaction.editReply("This action is only available inside the server.");
+        const staffIds = [process.env.SHOP_STAFF_ROLE_ID, process.env.ADMIN_ROLE_ID].filter(Boolean);
+        const member = await interaction.guild.members.fetch(interaction.user.id);
+        const isStaff = member.id === interaction.guild.ownerId || member.permissions.has(PermissionFlagsBits.Administrator) || member.roles.cache.some(role => staffIds.includes(role.id));
+        if (!isStaff) return interaction.editReply("❌ Only Shop Staff or Admin can manage orders.");
+
+        const [, action, orderId] = interaction.customId.split(":");
+        const ShopOrder = require("../models/ShopOrder");
+        const order = await ShopOrder.findOne({ _id: orderId, guildId: interaction.guildId });
+        if (!order) return interaction.editReply("Order not found.");
+
+        const transitions = {
+          accept: { from: ["requested"], to: "awaiting_payment", note: "Staff accepted order; payment instructions may now be provided." },
+          cancel: { from: ["requested", "awaiting_payment"], to: "cancelled", note: "Cancelled by Shop Staff." },
+          processing: { from: ["paid"], to: "processing", note: "Payment verified; order processing started." },
+          complete: { from: ["processing"], to: "completed", note: "Order delivery completed by Shop Staff." }
+        };
+        const transition = transitions[action];
+        if (!transition) return interaction.editReply("Invalid order action.");
+        if (!transition.from.includes(order.status)) {
+          return interaction.editReply(`This action is not available while the order is **${order.status}**. Payment must be verified before processing.`);
+        }
+
+        const updated = await ShopOrder.findOneAndUpdate(
+          { _id: order._id, guildId: interaction.guildId, status: { $in: transition.from } },
+          { $set: { status: transition.to }, $push: { statusHistory: { status: transition.to, changedBy: interaction.user.id, note: transition.note, changedAt: new Date() } } },
+          { new: true }
+        );
+        if (!updated) return interaction.editReply("Another staff member changed this order. Refresh and try again.");
+
+        const channel = await interaction.guild.channels.fetch(updated.orderChannelId).catch(() => null);
+        if (channel?.isTextBased()) {
+          const labels = { awaiting_payment: "🟠 Awaiting Payment", processing: "🔵 Processing", completed: "🟢 Completed", cancelled: "🔴 Cancelled" };
+          await channel.send({ content: `**Order status updated:** ${labels[updated.status] || updated.status}\nUpdated by: <@${interaction.user.id}>`, allowedMentions: { users: [interaction.user.id] } }).catch(console.error);
+          const nextButtons = new ActionRowBuilder();
+          if (updated.status === "paid") {
+            nextButtons.addComponents(new ButtonBuilder().setCustomId(`shop_order:processing:${updated._id}`).setLabel("Start Processing").setStyle(ButtonStyle.Primary));
+          } else if (updated.status === "processing") {
+            nextButtons.addComponents(new ButtonBuilder().setCustomId(`shop_order:complete:${updated._id}`).setLabel("Mark Completed").setStyle(ButtonStyle.Success));
+          } else if (updated.status === "requested") {
+            nextButtons.addComponents(new ButtonBuilder().setCustomId(`shop_order:accept:${updated._id}`).setLabel("Accept / Request Payment").setStyle(ButtonStyle.Success), new ButtonBuilder().setCustomId(`shop_order:cancel:${updated._id}`).setLabel("Cancel").setStyle(ButtonStyle.Danger));
+          }
+          if (nextButtons.components.length) await channel.send({ content: "Staff actions:", components: [nextButtons] }).catch(console.error);
+        }
+
+        const customer = await interaction.client.users.fetch(updated.userId).catch(() => null);
+        if (customer) await customer.send(`Update for **${updated.orderNumber}**: your order status is now **${updated.status}**.`).catch(() => null);
+        return interaction.editReply(`✅ Order **${updated.orderNumber}** updated to **${updated.status}**.`);
+      } catch (error) {
+        console.error("Shop order staff action error:", error);
+        return interaction.editReply("Could not update this order. Check permissions and MongoDB.").catch(() => null);
+      }
+    }
 
     // =====================================
     // 1. ACCEPT RULES BUTTON
